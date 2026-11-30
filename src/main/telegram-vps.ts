@@ -1,5 +1,6 @@
 import { createHmac, randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { attachmentFileExtension, isSupportedAttachmentName } from "@tommy/contracts/attachment-files";
 import { sourceText, sourceTranslateFor } from "@tommy/i18n/source";
 import { createTommyLogger, type Logger } from "@tommy/logging";
 import { userErrorMessage } from "@tommy/user-errors";
@@ -10,6 +11,7 @@ import {
   decodeTelegramUpdate,
   type TelegramApi,
   TelegramApiFailure,
+  type TelegramFileRef,
   type TelegramReplyMarkup,
   type TelegramUpdate,
 } from "./telegram-api";
@@ -49,9 +51,23 @@ const failureFields = (cause: Cause.Cause<unknown>) => {
   const error = Cause.squash(cause);
   if (error instanceof TelegramApiFailure) return { failure: error.kind, status: error.status };
   const tag = typeof error === "object" && error !== null && "_tag" in error ? error._tag : null;
-  return { failure: typeof tag === "string" ? tag : error instanceof Error ? error.name : "unknown", status: 0 };
+  // The step name of a lifecycle failure is a fixed text, never user content.
+  const operation =
+    typeof error === "object" && error !== null && "operation" in error && typeof error.operation === "string"
+      ? { operation: error.operation }
+      : {};
+  return {
+    failure: typeof tag === "string" ? tag : error instanceof Error ? error.name : "unknown",
+    status: 0,
+    ...operation,
+  };
 };
 const bodyLimit = 128 * 1024;
+
+/** True when Tommy can take the file as an attachment. A Telegram voice note is OGG, which only Telegram may send. */
+const telegramFileAccepted = (file: TelegramFileRef) =>
+  isSupportedAttachmentName(file.name) ||
+  (attachmentFileExtension(file.name) === "ogg" && /^audio\/ogg(?:;|$)/i.test(file.mimeType));
 
 /** How long a role from /new and a role question stay valid. */
 const ownerReplyWindow = 10 * 60_000;
@@ -596,12 +612,22 @@ export class TelegramVps {
     t: Translate,
   ) {
     if (!message.files.length) return [];
+    // Tommy refuses these files every time. A refusal at submit makes the webhook answer 503, and
+    // Telegram then sends the same update again forever, which blocks every later message of the chat.
+    const files = message.files.filter(telegramFileAccepted);
+    const refused = message.files.filter((file) => !telegramFileAccepted(file));
+    if (refused.length)
+      yield* this.#say(
+        chat,
+        t("status.messaging.telegramFileUnsupported", { names: refused.map((file) => file.name).join(", ") }),
+      );
+    if (!files.length) return message.text ? [] : null;
     const { api, settings } = this.#options;
     const loaded = yield* Effect.result(
       Effect.gen({ self: this }, function* () {
         const token =
           chat === settings.managerId ? settings.token : yield* api.getManagedBotToken(settings.token, chat);
-        return yield* Effect.forEach(message.files, (file) =>
+        return yield* Effect.forEach(files, (file) =>
           Effect.map(api.downloadFile(token, file.fileId), (bytes) => ({
             name: file.name,
             mimeType: file.mimeType,
